@@ -16,7 +16,7 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 const DATA_DIR = path.join(__dirname, 'data', 'raw');
 const MAX_PENDIENTES = 50000;    // Eventos retenidos en memoria si el archivo está bloqueado
 
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4; // v4: period/weather, bioma real, causa de daño, censo de entidades
 // Identificador único de esta ejecución del script (todas las sesiones de todos los bots)
 const RUN_ID = `run-${new Date().toISOString().replace(/[:.]/g, '-')}`;
 
@@ -32,6 +32,7 @@ const HEARTBEAT_MS = 1000;          // Frecuencia del heartbeat de telemetría
 const THREAT_CHECK_MS = 500;        // Frecuencia de vigilancia de monstruos
 const INVENTORY_SNAPSHOT_MS = 60000; // Frecuencia de la foto del inventario
 const SOCIAL_COOLDOWN_MS = 60000;   // Tiempo mínimo entre interacciones sociales de un bot
+const ENV_SNAPSHOT_MS = 10000;      // Frecuencia del censo de entidades alrededor del bot
 
 // --- Distancias y umbrales ---------------------------------------------------
 const ATTACK_RANGE = 4;          // Distancia (bloques) para atribuir daño a una entidad
@@ -45,6 +46,8 @@ const HUNGER_THRESHOLD = 14;     // Con hambre por debajo de esto, busca comida
 const LOW_HEALTH = 6;            // Con salud por debajo de esto, abandona el combate
 const MAX_LOGS = 64;             // Deja de talar al tener esta cantidad de troncos
 const MAX_TRUNK_HEIGHT = 8;      // Troncos máximos a talar por árbol
+const MAX_TREE_FAILS = 2;        // Fallos seguidos con un árbol antes de ignorarlo
+const ENV_RADIUS = 32;           // Radio del censo de entidades
 
 // Configuración de los bots.
 //   stepDistance: longitud media de cada tramo de exploración (bloques)
@@ -99,15 +102,46 @@ function estadoDe(profile) {
       rumbo: Math.random() * 2 * Math.PI, // Dirección de exploración actual (radianes)
       spawn: null,                        // Primera posición conocida del bot
       chunks: new Set(),                  // Chunks visitados ("x,z")
-      bioma: null                         // Último bioma visitado
+      bioma: null,                        // Último bioma visitado
+      periodo: null,                      // Último momento del día registrado
+      clima: null,                        // Último clima registrado
+      fallosArbol: new Map(),             // "x,z" del tronco -> fallos seguidos
+      arbolesIgnorados: new Set()         // "x,z" de troncos inalcanzables
     });
   }
   return estadoPerfiles.get(profile.name);
 }
 
+// Tipos de daño (minecraft:damage_type). El servidor los envía al conectar y el
+// paquete damage_event solo trae el índice, así que guardamos la tabla aquí.
+let tiposDanio = [];
+
 // ---------------------------------------------------------------------------
 // Captura del estado actual del bot
 // ---------------------------------------------------------------------------
+
+// En la 26.1, blockAt().biome.name llega vacío: se resuelve el id con el registro
+function nombreBioma(bot, pos) {
+  try {
+    return bot.registry.biomes[bot.world.getBiome(pos)]?.name || 'unknown';
+  } catch (_) {
+    return 'unknown';
+  }
+}
+
+function efectosActivos(bot) {
+  return Object.values(bot.entity?.effects ?? {}).map(e => ({
+    effect: bot.registry.effects[e.id]?.name ?? String(e.id),
+    amplifier: e.amplifier,
+    duration_ticks: e.duration
+  }));
+}
+
+// Slots de armadura del inventario del jugador: 5 cabeza, 6 pecho, 7 piernas, 8 pies
+function armadura(bot) {
+  const [head, chest, legs, feet] = [5, 6, 7, 8].map(i => bot.inventory.slots[i]?.name ?? null);
+  return { head, chest, legs, feet };
+}
 
 function capturarTelemetria(bot, sesion) {
   if (!bot.entity) return null;
@@ -123,30 +157,63 @@ function capturarTelemetria(bot, sesion) {
   }
 
   const spawn = sesion.estado.spawn;
+  const vel = bot.entity.velocity;
   return {
     x: round2(pos.x),
     y: round2(pos.y),
     z: round2(pos.z),
+    yaw_deg: grados(bot.entity.yaw),
+    pitch_deg: Math.round(bot.entity.pitch * 180 / Math.PI),
+    speed_bps: vel ? round2(Math.hypot(vel.x, vel.z) * 20) : null, // bloques/segundo (20 ticks/s)
     distance_from_spawn: spawn ? round2(Math.hypot(pos.x - spawn.x, pos.z - spawn.z)) : null,
     health: bot.health ?? null,
     food: bot.food ?? null,
     saturation: bot.foodSaturation != null ? round2(bot.foodSaturation) : null,
     oxygen: bot.oxygenLevel ?? null,
+    xp_level: bot.experience?.level ?? null,
+    xp_points: bot.experience?.points ?? null,
     in_water: Boolean(bot.entity.isInWater),
+    in_lava: Boolean(bot.entity.isInLava),
     on_ground: Boolean(bot.entity.onGround),
     held_item: bot.heldItem ? bot.heldItem.name : null,
+    armor: armadura(bot),
+    effects: efectosActivos(bot),
     block_under: bloqueBajoPies ? bloqueBajoPies.name : 'unknown',
-    biome: bloqueActual?.biome?.name ?? 'unknown'
+    block_at: bloqueActual ? bloqueActual.name : 'unknown', // air, water, tall_grass...
+    biome: nombreBioma(bot, pos)
   };
 }
 
-function capturarContextoJuego(bot) {
+// Momento del día según los ticks de Minecraft (0-23999)
+function periodoDelDia(ticks) {
+  if (ticks == null) return null;
+  if (ticks < 12000) return 'day';
+  if (ticks < 13000) return 'sunset';
+  if (ticks < 23000) return 'night';
+  return 'sunrise';
+}
+
+// Clima: en vanilla el nivel de trueno puede ser 1 sin lluvia (no se ve ni se oye),
+// así que solo hay tormenta si además está lloviendo.
+function climaActual(bot) {
+  if (!bot.isRaining) return 'clear';
+  return (bot.thunderState ?? 0) > 0 ? 'thunderstorm' : 'rain';
+}
+
+function capturarContextoJuego(bot, sesion) {
+  const ticks = bot.time?.timeOfDay ?? null;
   return {
     dimension: bot.game?.dimension ?? null,
-    time_of_day: bot.time?.timeOfDay ?? null, // 0-23999 ticks
+    game_mode: bot.game?.gameMode ?? null,
+    difficulty: sesion.dificultad,
+    time_of_day: ticks, // 0-23999 ticks
     day: bot.time?.day ?? null,
+    period: periodoDelDia(ticks), // day | sunset | night | sunrise
     is_day: bot.time?.isDay ?? null,
+    moon_phase: bot.time?.moonPhase ?? null, // 0 = luna llena ... 4 = luna nueva
+    weather: climaActual(bot),    // clear | rain | thunderstorm
     is_raining: Boolean(bot.isRaining),
+    rain_level: bot.rainState ?? 0,
     thunder_state: bot.thunderState ?? 0
   };
 }
@@ -209,7 +276,7 @@ function registrarEvento(bot, profile, sesion, tipoEvento, detalles = {}) {
       curiosity: profile.curiosity,
       sociability: profile.sociability
     },
-    game: capturarContextoJuego(bot),
+    game: capturarContextoJuego(bot, sesion),
     telemetry: capturarTelemetria(bot, sesion),
     details: detalles
   };
@@ -325,8 +392,12 @@ function detectarAmenaza(bot) {
   );
 }
 
+// Ignora troncos que ya fallaron varias veces (evita que el bot se atore en un ciclo)
 function buscarArbol(bot, sesion) {
-  return bot.findBlock({ matching: sesion.idsTroncos, maxDistance: TREE_SEARCH_RADIUS });
+  const ignorados = sesion.estado.arbolesIgnorados;
+  const posiciones = bot.findBlocks({ matching: sesion.idsTroncos, maxDistance: TREE_SEARCH_RADIUS, count: 32 });
+  const libre = posiciones.find(p => !ignorados.has(`${p.x},${p.z}`));
+  return libre ? bot.blockAt(libre) : null;
 }
 
 function buscarPresa(bot) {
@@ -449,12 +520,27 @@ async function talarArbol(bot, profile, sesion, bloque) {
     error = debeParar(sesion) ? 'interrupted' : err.message;
   }
 
+  // Contar fallos por columna del tronco; al llegar al límite, ignorar ese árbol
+  const outcome = troncos === 0 ? 'failed' : (error ? 'partial' : 'complete');
+  const claveArbol = `${posBase.x},${posBase.z}`;
+  const { fallosArbol, arbolesIgnorados } = sesion.estado;
+  let fallos = 0;
+  if (outcome === 'failed' && error !== 'interrupted') {
+    fallos = (fallosArbol.get(claveArbol) ?? 0) + 1;
+    fallosArbol.set(claveArbol, fallos);
+    if (fallos >= MAX_TREE_FAILS) arbolesIgnorados.add(claveArbol);
+  } else {
+    fallosArbol.delete(claveArbol);
+  }
+
   registrarEvento(bot, profile, sesion, 'tree_chopped', {
     wood_type: madera,
     position: posicion(posBase),
     logs_broken: troncos,
-    outcome: troncos === 0 ? 'failed' : (error ? 'partial' : 'complete'),
+    outcome,
     error,
+    attempt_failures: fallos,
+    blacklisted: arbolesIgnorados.has(claveArbol),
     duration_ms: Date.now() - inicio,
     logs_in_inventory: contarTroncos(bot)
   });
@@ -778,12 +864,56 @@ function registrarDescubrimientos(bot, profile, sesion) {
     });
   }
 
-  if (telem.biome !== 'unknown' && telem.biome !== estado.bioma) {
+  if (telem.biome && telem.biome !== 'unknown' && telem.biome !== estado.bioma) {
     if (estado.bioma) {
       registrarEvento(bot, profile, sesion, 'biome_change', { from_biome: estado.bioma, to_biome: telem.biome });
     }
     estado.bioma = telem.biome;
   }
+
+  // Cambios del entorno (cada bot los registra: hay duplicados a propósito, como en el chat)
+  const periodo = periodoDelDia(bot.time?.timeOfDay ?? null);
+  if (periodo && periodo !== estado.periodo) {
+    if (estado.periodo) {
+      registrarEvento(bot, profile, sesion, 'period_change', { from_period: estado.periodo, to_period: periodo });
+    }
+    estado.periodo = periodo;
+  }
+  const clima = climaActual(bot);
+  if (clima !== estado.clima) {
+    if (estado.clima) {
+      registrarEvento(bot, profile, sesion, 'weather_change', { from_weather: estado.clima, to_weather: clima });
+    }
+    estado.clima = clima;
+  }
+}
+
+// Censo de entidades alrededor del bot, agrupado por tipo y nombre
+function censoEntorno(bot) {
+  const pos = bot.entity.position;
+  const conteo = {};
+  let hostilMasCercano = null;
+  let total = 0;
+  for (const e of Object.values(bot.entities)) {
+    if (e === bot.entity || !e.position) continue;
+    const d = e.position.distanceTo(pos);
+    if (d > ENV_RADIUS) continue;
+    const tipo = esHostil(e) ? 'hostile' : (e.type ?? 'other');
+    const nombre = e.type === 'player' ? (NOMBRES_BOTS.has(e.username) ? 'bot' : 'human') : (e.name ?? 'unknown');
+    conteo[tipo] ??= {};
+    conteo[tipo][nombre] = (conteo[tipo][nombre] ?? 0) + 1;
+    total++;
+    if (tipo === 'hostile' && (!hostilMasCercano || d < hostilMasCercano.distance)) {
+      hostilMasCercano = { name: e.name, distance: round2(d) };
+    }
+  }
+  return { radius: ENV_RADIUS, total_entities: total, by_type: conteo, nearest_hostile: hostilMasCercano };
+}
+
+// Entidad (por id de red) descrita para el log; null si no existe
+function entidadPorId(bot, id) {
+  const e = id >= 0 ? bot.entities[id] : null;
+  return e ? describirEntidad(bot, e) : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -798,7 +928,7 @@ function crearBot(profile, intento = 0) {
     host: 'localhost',
     port: PORT,
     username: profile.name,
-    version: '1.20.4'
+    version: '26.1'
   });
 
   bot.loadPlugin(pathfinder);
@@ -820,8 +950,43 @@ function crearBot(profile, intento = 0) {
     amenazaPendiente: false,
     amenazasVistas: new Map(),
     ultimaInteraccion: 0,
-    idsTroncos: []
+    idsTroncos: [],
+    dificultad: null,
+    ultimoDamageEvent: null, // último paquete damage_event recibido sobre este bot
+    mensajeMuerte: null,
+    xpPrevia: null
   };
+
+  // --- Datos que mineflayer no expone bien en la 26.1: se leen del paquete directamente ---
+  bot._client.on('registry_data', paquete => {
+    if (paquete.id === 'minecraft:damage_type' && Array.isArray(paquete.entries)) {
+      tiposDanio = paquete.entries.map(e => e.key.replace(/^minecraft:/, ''));
+    }
+  });
+  // mineflayer traduce mal este paquete en la 26.1 (bot.game.difficulty queda undefined)
+  bot._client.on('difficulty', paquete => { sesion.dificultad = paquete.difficulty ?? null; });
+
+  // Causa real del daño: tipo (fall, mob_attack, drown...) y entidades responsables
+  bot._client.on('damage_event', paquete => {
+    if (!bot.entity || paquete.entityId !== bot.entity.id) return;
+    sesion.ultimoDamageEvent = {
+      damage_type: tiposDanio[paquete.sourceTypeId] ?? `id_${paquete.sourceTypeId}`,
+      attacker: entidadPorId(bot, paquete.sourceCauseId - 1),       // quien causó el daño
+      direct_source: entidadPorId(bot, paquete.sourceDirectId - 1), // p. ej. la flecha
+      at: Date.now()
+    };
+  });
+
+  // Mensaje de muerte oficial ("X was slain by Zombie")
+  bot._client.on('death_combat_event', paquete => {
+    if (!bot.entity || paquete.playerId !== bot.entity.id) return;
+    try {
+      const ChatMessage = require('prismarine-chat')(bot.registry);
+      sesion.mensajeMuerte = ChatMessage.fromNotch(paquete.message).toString();
+    } catch (_) {
+      sesion.mensajeMuerte = null;
+    }
+  });
 
   bot.on('spawn', () => {
     sesion.spawns += 1;
@@ -843,8 +1008,18 @@ function crearBot(profile, intento = 0) {
     sesion.idsTroncos = bot.registry.blocksArray.filter(b => esTronco(b.name)).map(b => b.id);
 
     registrarEvento(bot, profile, sesion, 'session_start', {
-      server: { host: 'localhost', port: PORT },
+      server: { host: 'localhost', port: PORT, brand: bot.game.serverBrand ?? null },
       version: bot.version,
+      world: {
+        level_type: bot.game.levelType ?? null,
+        hardcore: bot.game.hardcore ?? null,
+        min_y: bot.game.minY ?? null,
+        height: bot.game.height ?? null,
+        max_players: bot.game.maxPlayers ?? null,
+        view_distance: bot.game.serverViewDistance ?? null,
+        world_spawn: bot.spawnPoint ? posicion(bot.spawnPoint) : null
+      },
+      damage_types_known: tiposDanio.length,
       chunks_discovered_before: sesion.estado.chunks.size
     });
 
@@ -869,7 +1044,11 @@ function crearBot(profile, intento = 0) {
           total_items: items.reduce((s, i) => s + i.count, 0),
           free_slots: bot.inventory.emptySlotCount()
         });
-      }, INVENTORY_SNAPSHOT_MS)
+      }, INVENTORY_SNAPSHOT_MS),
+      setInterval(() => {
+        if (!bot.entity) return;
+        registrarEvento(bot, profile, sesion, 'environment_snapshot', censoEntorno(bot));
+      }, ENV_SNAPSHOT_MS)
     );
 
     // Iniciar el comportamiento autónomo
@@ -885,11 +1064,18 @@ function crearBot(profile, intento = 0) {
     if (anterior == null || actual == null || actual >= anterior) return;
 
     const cercana = entidadCercana(bot);
+    // damage_event llega justo antes que la actualización de salud
+    const ev = sesion.ultimoDamageEvent && Date.now() - sesion.ultimoDamageEvent.at < 1000
+      ? sesion.ultimoDamageEvent : null;
+    sesion.ultimoDamageEvent = null;
     const detalles = {
       health_before: anterior,
       health_after: actual,
       damage: round2(anterior - actual),
-      probable_cause: causaProbable(bot, cercana),
+      damage_type: ev ? ev.damage_type : null,     // causa real según el servidor
+      attacker: ev ? ev.attacker : null,
+      direct_source: ev ? ev.direct_source : null,
+      probable_cause: causaProbable(bot, cercana), // heurística anterior (para comparar)
       nearest_entity: cercana
     };
     sesion.ultimoDanio = { ...detalles, at: new Date().toISOString() };
@@ -900,13 +1086,59 @@ function crearBot(profile, intento = 0) {
     sesion.muertes += 1;
     sesion.muerto = true;
     if (bot.pathfinder) bot.pathfinder.stop(); // Cortar la ruta en curso
-    registrarEvento(bot, profile, sesion, 'death', {
-      deaths_in_session: sesion.muertes,
-      time_alive_ms: sesion.vidaInicio ? Date.now() - sesion.vidaInicio : null,
-      last_damage: sesion.ultimoDanio
-    });
-    sesion.ultimoDanio = null;
+    const tiempoVivo = sesion.vidaInicio ? Date.now() - sesion.vidaInicio : null;
+    const actividad = sesion.actividad;
     sesion.actividad = 'dead';
+    // Esperar un instante por si el mensaje de muerte llega después de la salud
+    setTimeout(() => {
+      registrarEvento(bot, profile, sesion, 'death', {
+        deaths_in_session: sesion.muertes,
+        time_alive_ms: tiempoVivo,
+        activity_at_death: actividad,
+        death_message: sesion.mensajeMuerte,
+        last_damage: sesion.ultimoDanio
+      });
+      sesion.ultimoDanio = null;
+      sesion.mensajeMuerte = null;
+    }, 300);
+  });
+
+  bot.on('experience', () => {
+    const previo = sesion.xpPrevia;
+    sesion.xpPrevia = bot.experience.points;
+    if (previo == null || bot.experience.points <= previo) return;
+    registrarEvento(bot, profile, sesion, 'xp_gained', {
+      points_gained: bot.experience.points - previo, level: bot.experience.level, total_points: bot.experience.points
+    });
+  });
+
+  // Efectos de poción sobre el propio bot (veneno, regeneración...)
+  bot.on('entityEffect', (entidad, efecto) => {
+    if (entidad !== bot.entity) return;
+    registrarEvento(bot, profile, sesion, 'effect_started', {
+      effect: bot.registry.effects[efecto.id]?.name ?? String(efecto.id),
+      amplifier: efecto.amplifier, duration_ticks: efecto.duration
+    });
+  });
+  bot.on('entityEffectEnd', (entidad, efecto) => {
+    if (entidad !== bot.entity) return;
+    registrarEvento(bot, profile, sesion, 'effect_ended', {
+      effect: bot.registry.effects[efecto.id]?.name ?? String(efecto.id)
+    });
+  });
+
+  // Jugadores que entran o salen del servidor (bots y humanos)
+  bot.on('playerJoined', jugador => {
+    if (!sesion.inicio || jugador.username === bot.username) return;
+    registrarEvento(bot, profile, sesion, 'player_joined', {
+      username: jugador.username, is_bot: NOMBRES_BOTS.has(jugador.username)
+    });
+  });
+  bot.on('playerLeft', jugador => {
+    if (jugador.username === bot.username) return;
+    registrarEvento(bot, profile, sesion, 'player_left', {
+      username: jugador.username, is_bot: NOMBRES_BOTS.has(jugador.username)
+    });
   });
 
   // Ítems que el bot recoge del suelo (madera, carne, regalos de otros bots...)

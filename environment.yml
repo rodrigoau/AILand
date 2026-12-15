@@ -1,0 +1,12 @@
+name: ailand
+channels:
+  - defaults
+dependencies:
+  - jupyterlab
+  - pandas
+  - scikit-learn
+  - numpy
+  - python=3.12
+  - seaborn
+  - matplotlib
+prefix: /home/rodrigo/miniconda3/envs/ailand
